@@ -33,7 +33,7 @@ class PolicyEngine:
 
     def __init__(self, commands=None, services=None, allowed_paths=None,
                  denied_paths=None, write_paths=None) -> None:
-        self.commands = commands or []
+        self.commands = commands or ["/usr/bin/docker ps", "/usr/bin/docker ps -a", "/usr/bin/docker inspect", "/usr/bin/docker compose ls", "/usr/bin/docker compose config"]
         self.services = services or ["nginx", "docker", "ssh"]
         self.allowed_paths = allowed_paths or ["/etc/os-release", "/etc/hostname"]
         self.denied_paths = denied_paths or ["/etc/shadow", "/etc/passwd"]

@@ -21,14 +21,18 @@ from tools.mock_agent import (
 class TestPolicyEngine:
     def setup_method(self):
         self.engine = PolicyEngine(
-            commands=["systemctl status", "uptime"],
+            commands=["systemctl status", "uptime",
+                      "/usr/bin/docker ps", "/usr/bin/docker ps -a",
+                      "/usr/bin/docker inspect", "/usr/bin/docker compose ls",
+                      "/usr/bin/docker compose config"],
             services=["nginx", "docker"],
             allowed_paths=["/etc/os-release"],
             write_paths=["/var/log/app.log"],
         )
         self.engine.add_token("ro-token", scope=Scope.READONLY, files=["/etc/os-release"])
         self.engine.add_token("op-token", scope=Scope.OPERATOR,
-                             commands=["systemctl status"], services=["nginx"])
+                             commands=["systemctl status", "/usr/bin/docker ps",
+                                       "/usr/bin/docker compose config"], services=["nginx"])
         self.engine.add_token("disabled-token", scope=Scope.OPERATOR, disabled=True)
 
     def test_readonly_can_read_allowed_file(self):
@@ -60,6 +64,27 @@ class TestPolicyEngine:
         ok, reason = self.engine.can_run_command("op-token", "rm -rf /")
         assert ok is False
         assert "not in token allowlist" in reason
+
+    def test_operator_can_run_docker_commands(self):
+        # T3: docker read-only commands in token-specific allowlist
+        for cmd in ["/usr/bin/docker ps", "/usr/bin/docker compose config"]:
+            ok, _ = self.engine.can_run_command("op-token", cmd)
+            assert ok is True, f"expected {cmd} to be allowed"
+
+    def test_global_allowlist_docker_commands(self):
+        # op-token has commands set, so global docker commands not in token list are denied
+        ok, reason = self.engine.can_run_command("op-token", "/usr/bin/docker ps -a")
+        assert ok is False, "docker ps -a not in token-specific list must be denied"
+        assert "not in token allowlist" in reason
+
+    def test_readonly_cannot_run_docker_commands(self):
+        ok, _ = self.engine.can_run_command("ro-token", "/usr/bin/docker ps")
+        assert ok is False, "readonly token must not run docker commands"
+
+    def test_docker_destructive_command_denied(self):
+        ok, reason = self.engine.can_run_command("op-token", "/usr/bin/docker rm")
+        assert ok is False, "docker rm must be denied"
+        assert "not in" in reason
 
     def test_operator_can_manage_allowed_service(self):
         ok, _ = self.engine.can_manage_service("op-token", "nginx")
@@ -171,8 +196,8 @@ class TestAuditLogger:
 class TestMockApiWithPolicy:
     def setup_method(self):
         self.policy = PolicyEngine(
-            commands=["uptime"],
-            services=["nginx"],
+            commands=["uptime", "/usr/bin/docker ps", "/usr/bin/docker compose ls"],
+            services=["nginx", "docker"],
             allowed_paths=["/etc/os-release"],
             write_paths=["/var/log/app.log"],
         )
@@ -195,6 +220,19 @@ class TestMockApiWithPolicy:
 
     def test_execute_disallowed_command_returns_403(self):
         r = self.client.post("/v1/execute", json={"command": "rm -rf /"}, headers=self.headers)
+        assert r.status_code == 403
+
+    def test_execute_docker_ps_allowed(self):
+        # T3: docker read-only commands via global allowlist
+        r = self.client.post("/v1/execute", json={"command": "/usr/bin/docker ps"}, headers=self.headers)
+        assert r.status_code == 200
+
+    def test_execute_docker_compose_ls_allowed(self):
+        r = self.client.post("/v1/execute", json={"command": "/usr/bin/docker compose ls"}, headers=self.headers)
+        assert r.status_code == 200
+
+    def test_execute_docker_destructive_denied(self):
+        r = self.client.post("/v1/execute", json={"command": "/usr/bin/docker rm -f mycontainer"}, headers=self.headers)
         assert r.status_code == 403
 
     def test_service_status_ok(self):

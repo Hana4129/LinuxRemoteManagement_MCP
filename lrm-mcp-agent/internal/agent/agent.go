@@ -23,8 +23,8 @@ type Agent struct {
 	engine      *policy.Engine
 	auditLog    *audit.Logger
 	tokens      map[string]tokenEntry
-	rateLimiter *rateLimiter
 	revocations *revocationStore
+	rateLimiter *rateLimiter
 	mu          sync.RWMutex
 }
 
@@ -56,22 +56,23 @@ func New(cfg *config.Config) (*Agent, error) {
 		MaxFileSizeMB: cfg.Agent.Allowlist.MaxFileSizeMB,
 	}
 	engine := policy.NewEngine(global)
+	revocations := newRevocationStore(cfg.Agent.DataDir)
+	if err := revocations.load(); err != nil {
+		auditLog.Shutdown()
+		return nil, err
+	}
 	a := &Agent{
 		cfg:         cfg,
 		engine:      engine,
 		auditLog:    auditLog,
 		tokens:      make(map[string]tokenEntry),
+		revocations: revocations,
 		rateLimiter: newRateLimiter(cfg.Agent.RateLimit.PerMinute, cfg.Agent.RateLimit.Burst),
-		revocations: newRevocationStore(cfg.Agent.DataDir),
 	}
 	for _, t := range cfg.Agent.Tokens {
+		t.Disabled = t.Disabled || revocations.contains(t.ID)
 		a.addToken(t)
 	}
-	// 再起動後に失効済みトークンが復活しないよう、起動時に永続化済み失効を読み込む
-	if err := a.revocations.load(); err != nil {
-		log.Printf("revocation load failed (starting without persisted revocations): %v", err)
-	}
-	a.applyRevocations()
 	return a, nil
 }
 
@@ -140,6 +141,7 @@ func (a *Agent) Reload(cfg *config.Config) {
 		} else {
 			scope = policy.ScopeReadonly
 		}
+		t.Disabled = t.Disabled || a.revocations.contains(t.ID)
 		tp := policy.TokenPolicy{
 			ID:       t.ID,
 			Name:     t.Name,
@@ -159,38 +161,10 @@ func (a *Agent) Reload(cfg *config.Config) {
 		}
 	}
 
-	// hot reload で失効済みトークンが復活しないよう、
-	// ディスクから最新の失効記録を読み込んで新マップへ再適用する
-	if err := a.revocations.load(); err != nil {
-		log.Printf("revocation reload failed (keeping in-memory state): %v", err)
-	}
-	applyRevocations(tokens, engine, a.revocations)
-
 	a.engine = engine
 	a.tokens = tokens
 	a.auditLog.Log("system", "config_reload", cfg.Agent.Name, "ok", "", "")
 	log.Printf("agent reloaded: %d tokens active", len(tokens))
-}
-
-// applyRevocations はエージェント全体 (現在のtokens/engine) に永続化済み失効を適用する。
-func (a *Agent) applyRevocations() {
-	a.mu.RLock()
-	tokens, engine := a.tokens, a.engine
-	a.mu.RUnlock()
-	applyRevocations(tokens, engine, a.revocations)
-}
-
-// applyRevocations はトークンマップとポリシーエンジンへ失効状態を適用する。
-func applyRevocations(tokens map[string]tokenEntry, engine *policy.Engine, store *revocationStore) {
-	for _, id := range store.ids() {
-		if entry, ok := tokens[id]; ok && !entry.Disabled {
-			entry.Disabled = true
-			tokens[id] = entry
-		}
-		if tp := engine.GetToken(id); tp != nil {
-			tp.Disabled = true
-		}
-	}
 }
 
 func (a *Agent) Handler() http.Handler {
@@ -202,17 +176,13 @@ func (a *Agent) Handler() http.Handler {
 	mux.HandleFunc("/v1/services/", a.handleServices)
 	mux.HandleFunc("/v1/files", a.handleFiles)
 	mux.HandleFunc("/v1/execute", a.handleExecute)
-	mux.HandleFunc("/v1/admin/tokens/", a.handleAdminTokens)
-	mux.HandleFunc("/v1/admin/tokens", a.handleAdminTokens)
+	mux.HandleFunc("/v1/admin/tokens/", a.handleAdminToken)
 	mux.HandleFunc("/metrics", handleMetrics)
 	return a.middlewareStack(mux)
 }
 
-func (a *Agent) handleAdminTokens(w http.ResponseWriter, r *http.Request) {
-	// GET /v1/admin/tokens      : トークン一覧 (id/name/scope/disabledのみ)
-	// POST /v1/admin/tokens/{id}/revoke : トークン失効
-	// いずれも AdminTokenHash 設定時のみ有効で、X-LRM-Admin-Token で認証する。
-	if a.cfg.Agent.AdminTokenHash == "" {
+func (a *Agent) handleAdminToken(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || a.cfg.Agent.AdminTokenHash == "" {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
 		return
 	}
@@ -222,60 +192,31 @@ func (a *Agent) handleAdminTokens(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
-	if r.Method == http.MethodGet && (r.URL.Path == "/v1/admin/tokens" || r.URL.Path == "/v1/admin/tokens/") {
-		a.handleListTokens(w, r)
-		return
-	}
-	if r.Method == http.MethodPost {
-		a.handleAdminTokenRevoke(w, r)
-		return
-	}
-	writeJSON(w, http.StatusNotFound, map[string]string{"error": "not found"})
-}
-
-// handleListTokens はトークン一覧を返す。hash等の秘密値は含まない。
-// Console側のagent_token_id自動解決 (name -> id) 用。
-func (a *Agent) handleListTokens(w http.ResponseWriter, r *http.Request) {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	tokens := make([]map[string]interface{}, 0, len(a.tokens))
-	for _, tp := range a.engine.ListTokens() {
-		tokens = append(tokens, map[string]interface{}{
-			"id":       tp.ID,
-			"name":     tp.Name,
-			"scope":    string(tp.Scope),
-			"disabled": tp.Disabled,
-		})
-	}
-	a.auditLog.Log("admin", "token_list", r.URL.Path, "ok", "", clientIP(r))
-	writeJSON(w, http.StatusOK, map[string]interface{}{"tokens": tokens})
-}
-
-func (a *Agent) handleAdminTokenRevoke(w http.ResponseWriter, r *http.Request) {
 	tokenID := strings.TrimPrefix(r.URL.Path, "/v1/admin/tokens/")
 	tokenID = strings.TrimSuffix(tokenID, "/revoke")
 	if tokenID == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "token id required"})
 		return
 	}
-	a.mu.Lock()
-	token, ok := a.tokens[tokenID]
-	if ok {
-		token.Disabled = true
-		a.tokens[tokenID] = token
-	}
-	a.mu.Unlock()
+	a.mu.RLock()
+	_, ok := a.tokens[tokenID]
+	a.mu.RUnlock()
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "token not found"})
 		return
 	}
+	if err := a.revocations.add(tokenID); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to persist token revocation"})
+		return
+	}
+	a.mu.Lock()
+	token := a.tokens[tokenID]
+	token.Disabled = true
+	a.tokens[tokenID] = token
 	if policyToken := a.engine.GetToken(tokenID); policyToken != nil {
 		policyToken.Disabled = true
 	}
-	// 失効を永続化し、reload/再起動後も旧tokenが復活しないようにする
-	if err := a.revocations.add(tokenID); err != nil {
-		log.Printf("revocation persist failed for %s (in-memory revoke still active): %v", tokenID, err)
-	}
+	a.mu.Unlock()
 	a.auditLog.Log("admin", "token_revoke", tokenID, "ok", "", clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]interface{}{"revoked": true, "token_id": tokenID})
 }
@@ -286,7 +227,7 @@ func (a *Agent) middlewareStack(h http.Handler) http.Handler {
 			h.ServeHTTP(w, r)
 			return
 		}
-		if strings.HasPrefix(r.URL.Path, "/v1/admin/tokens/") || r.URL.Path == "/v1/admin/tokens" {
+		if strings.HasPrefix(r.URL.Path, "/v1/admin/tokens/") {
 			h.ServeHTTP(w, r)
 			return
 		}
@@ -323,7 +264,7 @@ func (a *Agent) authenticate(r *http.Request) (*tokenEntry, bool) {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 	for _, t := range a.tokens {
-		if !t.Disabled && subtle.ConstantTimeCompare([]byte(t.hash), []byte(hashStr)) == 1 {
+		if !t.Disabled && !a.revocations.contains(t.id) && subtle.ConstantTimeCompare([]byte(t.hash), []byte(hashStr)) == 1 {
 			return &t, true
 		}
 	}

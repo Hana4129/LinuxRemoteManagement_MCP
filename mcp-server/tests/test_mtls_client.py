@@ -17,6 +17,8 @@ import asyncio
 import ssl
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from app.agent_client import AgentClient
 from app.config import AgentConfig, AppConfig, ConsoleConfig, ServerConfig, _build_agent_ssl_context
 from app.db import TokenStore
@@ -164,3 +166,46 @@ def test_agent_client_requires_pair_cert_key(tmp_path):
     kwargs = mock_client.call_args.kwargs
     assert isinstance(kwargs["verify"], ssl.SSLContext)
     assert kwargs["verify"].verify_mode == ssl.CERT_NONE
+
+
+def test_agent_client_reports_agent_policy_reason_on_403(tmp_path):
+    """403ではAgentが返したポリシー拒否理由をMCPツール結果に含める。"""
+    cfg = _config(tmp_path, AgentConfig(timeout_seconds=5.0, tls_verify=False))
+    store = TokenStore(tmp_path / "tokens.db")
+    store.create_token(name="agent", server_ids=["dev"], scope="operator")
+    client = AgentClient(cfg, store)
+    client._client.request = AsyncMock(  # type: ignore[method-assign]
+        return_value=httpx.Response(403, json={"error": "command not in global allowlist"})
+    )
+    try:
+        result = asyncio.run(
+            client.request(cfg.servers[0], "POST", "/v1/execute", scope="operator")
+        )
+    finally:
+        asyncio.run(client.aclose())
+
+    assert not result.ok
+    assert result.error_kind == "forbidden"
+    assert result.error == "Agentのポリシーで拒否されました (HTTP 403): command not in global allowlist"
+
+
+def test_agent_client_distinguishes_invalid_agent_credential_on_401(tmp_path):
+    """401はポリシー拒否と混同せず、Credential不受理として報告する。"""
+    cfg = _config(tmp_path, AgentConfig(timeout_seconds=5.0, tls_verify=False))
+    store = TokenStore(tmp_path / "tokens.db")
+    store.create_token(name="agent", server_ids=["dev"], scope="operator")
+    client = AgentClient(cfg, store)
+    client._client.request = AsyncMock(  # type: ignore[method-assign]
+        return_value=httpx.Response(401, json={"error": "unauthorized"})
+    )
+    try:
+        result = asyncio.run(
+            client.request(cfg.servers[0], "GET", "/v1/system", scope="operator")
+        )
+    finally:
+        asyncio.run(client.aclose())
+
+    assert not result.ok
+    assert result.error_kind == "auth"
+    assert result.error is not None
+    assert "Agent認証失敗 (HTTP 401)" in result.error

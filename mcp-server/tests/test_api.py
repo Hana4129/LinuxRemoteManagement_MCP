@@ -127,22 +127,18 @@ def test_nodes_reports_unreachable(client):
 
 
 def test_install_status_label_covers_agent_client_kinds():
-    """AgentClient の error_kind が全てUIラベルへ引けること。
-
-    Agentが401/403を返すと AgentClient は kind="auth" を返す。
-    INSTALL_STATUS_LABELS に "auth" が無いとラベルが「エラー」へfallbackし、
-    認証エラーが区別できなくなる (回帰防止)。
-    """
+    """AgentClient の error_kind が全てUIラベルへ引けること。"""
     from app.agent_client import AgentResult
     from app.status import INSTALL_STATUS_LABELS, install_status_label
 
     # AgentClient が返し得る kind を実際に生成して網羅性を確認する
-    auth_result = AgentResult.failure("認証エラー (HTTP 401)：トークンが無効か権限がありません。", kind="auth")
+    auth_result = AgentResult.failure("Agent認証失敗 (HTTP 401)", kind="auth")
     assert auth_result.error_kind == "auth"
     assert install_status_label(auth_result.error_kind) == "導入済み（認証エラー）"
+    assert install_status_label("forbidden") == "導入済み（権限拒否）"
 
     # ラベルが fallback ("エラー") になっていない kinds を列挙
-    for kind in ("running", "auth", "http_error", "not_responding", "unreachable", "no_token"):
+    for kind in ("running", "auth", "forbidden", "http_error", "not_responding", "unreachable", "no_token"):
         assert kind in INSTALL_STATUS_LABELS, f"error_kind '{kind}' にUIラベルが無い"
         assert install_status_label(kind) != "エラー"
 

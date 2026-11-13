@@ -44,6 +44,11 @@ func newTestConfig(dataDir string) *config.Config {
 					Scope: "operator",
 					Commands: []string{
 						"systemctl restart nginx",
+						"/usr/bin/docker ps",
+						"/usr/bin/docker ps -a",
+						"/usr/bin/docker inspect",
+						"/usr/bin/docker compose ls",
+						"/usr/bin/docker compose config",
 					},
 					Services: []string{
 						"nginx",
@@ -53,9 +58,18 @@ func newTestConfig(dataDir string) *config.Config {
 			Allowlist: config.Allowlist{
 				Commands: []string{
 					"systemctl restart nginx",
+					"/usr/bin/docker ps",
+						"/usr/bin/docker ps -a",
+						"/usr/bin/docker inspect",
+						"/usr/bin/docker compose ls",
+					"/usr/bin/docker ps -a",
+					"/usr/bin/docker inspect",
+					"/usr/bin/docker compose ls",
+					"/usr/bin/docker compose config",
 				},
 				Services: []string{
 					"nginx",
+					"docker",
 				},
 				AllowedPaths: []string{
 					"/etc/",
@@ -232,6 +246,72 @@ func TestHandleExecute_OperatorOnly(t *testing.T) {
 
 	if rr.Code != http.StatusForbidden {
 		t.Errorf("expected 403 for readonly token, got %d", rr.Code)
+	}
+}
+
+func TestHandleExecute_DockerCommands_OperatorAllowed(t *testing.T) {
+	agent := newTestAgent(t)
+	defer agent.Shutdown()
+
+	// T3: docker read-only commands should be allowed for operator token
+	dockerCommands := []string{
+		"/usr/bin/docker ps",
+						"/usr/bin/docker ps -a",
+						"/usr/bin/docker inspect",
+						"/usr/bin/docker compose ls",
+		"/usr/bin/docker ps -a",
+		"/usr/bin/docker inspect",
+		"/usr/bin/docker compose ls",
+		"/usr/bin/docker compose config",
+	}
+	for _, cmd := range dockerCommands {
+		req := httptest.NewRequest("POST", "/v1/execute", strings.NewReader(`{"command":"`+cmd+`"}`))
+		req.Header.Set("Authorization", "Bearer op-secret")
+		req.Header.Set("Content-Type", "application/json")
+
+		handler := agent.Handler()
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Errorf("expected 200 for operator docker command %q, got %d", cmd, rr.Code)
+		}
+	}
+}
+
+func TestHandleExecute_DockerCommands_RootReadonlyDenied(t *testing.T) {
+	agent := newTestAgent(t)
+	defer agent.Shutdown()
+
+	// readonly token must be denied docker commands (401 at auth, but since token is valid it's 403)
+	req := httptest.NewRequest("POST", "/v1/execute", strings.NewReader(`{"command":"/usr/bin/docker ps"}`))
+	req.Header.Set("Authorization", "Bearer ro-secret")
+	req.Header.Set("Content-Type", "application/json")
+
+	handler := agent.Handler()
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for readonly docker command, got %d", rr.Code)
+	}
+}
+
+func TestHandleExecute_NotAllowlistedCommand(t *testing.T) {
+	agent := newTestAgent(t)
+	defer agent.Shutdown()
+
+	// non-allowlisted command must be denied
+	req := httptest.NewRequest("POST", "/v1/execute", strings.NewReader(`{"command":"docker rm -f $(cat)"}`))
+	req.Header.Set("Authorization", "Bearer op-secret")
+	req.Header.Set("Content-Type", "application/json")
+
+	handler := agent.Handler()
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusForbidden {
+		t.Errorf("expected 403 for non-allowlisted command, got %d", rr.Code)
 	}
 }
 

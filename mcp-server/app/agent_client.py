@@ -55,6 +55,19 @@ def _brief(message: str, limit: int = 160) -> str:
     return message if len(message) <= limit else message[:limit] + "…"
 
 
+def _agent_error_detail(resp: httpx.Response) -> str:
+    try:
+        body = resp.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    detail = body.get("error") or body.get("detail")
+    if not isinstance(detail, str):
+        return ""
+    return _brief(" ".join(detail.split()))
+
+
 def _looks_like_refused(exc: Exception) -> bool:
     text = str(exc)
     return any(marker in text for marker in _REFUSED_MARKERS)
@@ -104,6 +117,9 @@ class AgentClient:
                 return None
             if principal.principal_id and not self._store.has_permission(principal.principal_id, server_id, scope or principal.scope):
                 return None
+            agent_credential = self._store.find_agent_credential(server_id)
+            if agent_credential is not None:
+                return agent_credential
             return principal
         agent_credential = self._store.find_agent_credential(server_id)
         if agent_credential is not None:
@@ -161,10 +177,18 @@ class AgentClient:
 
         latency = _elapsed(started)
 
-        if resp.status_code in (401, 403):
+        if resp.status_code == 401:
             return AgentResult.failure(
-                f"認証エラー (HTTP {resp.status_code})：トークンが無効か権限がありません。",
+                "Agent認証失敗 (HTTP 401): 登録済みCredentialがAgentに受け付けられません。"
+                "ConsoleのCredentialとAgent側の有効なトークン設定の対応を確認してください。",
                 kind="auth",
+                latency_ms=latency,
+            )
+        if resp.status_code == 403:
+            detail = _agent_error_detail(resp) or "Agent応答に拒否理由がありません。Agent監査ログを確認してください。"
+            return AgentResult.failure(
+                f"Agentのポリシーで拒否されました (HTTP 403): {detail}",
+                kind="forbidden",
                 latency_ms=latency,
             )
         if resp.status_code >= 400:
@@ -217,4 +241,3 @@ class AgentClient:
         return await self.request(
             server, "POST", "/v1/files", scope="operator", params={"path": path}, json_body={"content": content}
         )
-

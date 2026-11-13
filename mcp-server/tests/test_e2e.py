@@ -151,7 +151,8 @@ def test_e2e_read_file_denied(e2e):
     """Agent (403) が拒否したパスはエラーとして返る。"""
     data = call(e2e, "read_file", {"server": "dev-web-01", "path": "/etc/shadow"})
     assert data["ok"] is False
-    assert data["error_kind"] == "auth"  # 401/403 → auth
+    assert data["error_kind"] == "forbidden"
+    assert "path not allowed: /etc/shadow" in data["error"]
 
 
 def test_e2e_unknown_server_is_error(e2e):

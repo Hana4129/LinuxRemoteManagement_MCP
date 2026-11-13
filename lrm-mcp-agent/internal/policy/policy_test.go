@@ -4,7 +4,7 @@ import "testing"
 
 func newTestEngine() *Engine {
 	global := GlobalPolicy{
-		Commands:      []string{"/usr/bin/systemctl restart nginx"},
+		Commands:      []string{"/usr/bin/systemctl restart nginx", "/usr/bin/docker ps", "/usr/bin/docker ps -a", "/usr/bin/docker inspect", "/usr/bin/docker compose ls", "/usr/bin/docker compose config"},
 		Services:      []string{"nginx", "docker"},
 		AllowedPaths:  []string{"/etc/", "/var/log/"},
 		DeniedPaths:   []string{"/etc/shadow", "/etc/sudoers"},
@@ -13,7 +13,7 @@ func newTestEngine() *Engine {
 	e := NewEngine(global)
 	e.AddToken(TokenPolicy{ID: "ro", Name: "readonly", Scope: ScopeReadonly})
 	e.AddToken(TokenPolicy{ID: "op", Name: "operator", Scope: ScopeOperator,
-		Commands: []string{"/usr/bin/systemctl restart docker"},
+		Commands: []string{"/usr/bin/systemctl restart docker", "/usr/bin/docker ps", "/usr/bin/docker compose config"},
 		Services: []string{"nginx"},
 		Files:    []string{"/etc/nginx/nginx.conf"},
 	})
@@ -82,6 +82,41 @@ func TestCanRunCommand(t *testing.T) {
 	}
 	if ok, _ := e.CanRunCommand("op", "rm -rf /"); ok {
 		t.Error("deny by default: arbitrary command must be denied")
+	}
+	// T3: docker read-only commands via token-specific allowlist
+	if ok, _ := e.CanRunCommand("op", "/usr/bin/docker ps"); !ok {
+		t.Error("operator token should run docker ps (T3)")
+	}
+	if ok, _ := e.CanRunCommand("op", "/usr/bin/docker compose config"); !ok {
+		t.Error("operator token should run docker compose config (T3)")
+	}
+	if ok, _ := e.CanRunCommand("op", "/usr/bin/docker rm"); ok {
+		t.Error("docker rm not in allowlist must be denied")
+	}
+	// readonly token must not run docker commands even if in global allowlist
+	if ok, _ := e.CanRunCommand("ro", "/usr/bin/docker ps"); ok {
+		t.Error("readonly token must not run docker commands")
+	}
+}
+
+func TestCanRunCommand_GlobalAllowlist(t *testing.T) {
+	// Operator token without token-specific Commands falls back to global allowlist
+	e := NewEngine(GlobalPolicy{
+		Commands: []string{"/usr/bin/docker ps", "/usr/bin/docker ps -a", "/usr/bin/docker inspect", "/usr/bin/docker compose ls", "/usr/bin/docker compose config"},
+	})
+	e.AddToken(TokenPolicy{ID: "op2", Name: "operator-no-cmds", Scope: ScopeOperator})
+
+	if ok, _ := e.CanRunCommand("op2", "/usr/bin/docker ps"); !ok {
+		t.Error("global-allowlist docker ps should be allowed for operator token")
+	}
+	if ok, _ := e.CanRunCommand("op2", "/usr/bin/docker compose ls"); !ok {
+		t.Error("global-allowlist docker compose ls should be allowed for operator token")
+	}
+	if ok, _ := e.CanRunCommand("op2", "/usr/bin/docker rm"); ok {
+		t.Error("docker rm not in global allowlist must be denied")
+	}
+	if ok, reason := e.CanRunCommand("op2", "docker ps"); ok {
+		t.Errorf("non-allowlisted path 'docker ps' must be denied, got reason: %s", reason)
 	}
 }
 

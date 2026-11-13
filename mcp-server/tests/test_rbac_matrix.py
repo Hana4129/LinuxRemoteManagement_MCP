@@ -209,6 +209,42 @@ def test_principal_server_permission_separation(tmp_path, store):
         asyncio.new_event_loop().run_until_complete(agent.aclose())
 
 
+def test_agent_client_uses_registered_agent_credential_for_mcp_principal(tmp_path, store):
+    """認証済みMCP主体の権限を確認しつつ、登録済みAgent credentialをAgentへ送る。"""
+    import asyncio
+
+    config = _config(tmp_path)
+    store.create_principal("operator-user", "Operator User", "operator")
+    principal = store.get_principal_by_subject("operator-user")
+    assert principal
+    principal_record, _ = store.create_token(
+        name="operator-mcp-token",
+        server_ids=["*"],
+        scope="operator",
+        principal_id=principal["id"],
+    )
+    store.grant_permission(principal["id"], "srv-a", "operator")
+    agent_credential = store.create_agent_credential(
+        "srv-a",
+        "srv-a-agent",
+        "agent-only-token",
+        agent_token_id="agent-operator",
+    )
+
+    agent = AgentClient(config, store)
+    try:
+        context = set_current_token(principal_record)
+        try:
+            selected = agent._token_for("srv-a", scope="operator")
+            assert selected is not None
+            assert selected.id == agent_credential.id
+            assert selected.token_raw == "agent-only-token"
+        finally:
+            reset_current_token(context)
+    finally:
+        asyncio.run(agent.aclose())
+
+
 
 # ---------------------------------------------------------------------------
 # 3. 並行した grant/revoke と token 認証
@@ -493,4 +529,3 @@ def test_oidc_key_rotation_picks_up_new_jwks(tmp_path, store, monkeypatch):
         new_token = _make_jwt(new_pem, _claims("alice"), kid="new-key")
         response = client.get("/api/meta", headers={"Authorization": f"Bearer {new_token}"})
     assert response.status_code == 200, response.text
-
