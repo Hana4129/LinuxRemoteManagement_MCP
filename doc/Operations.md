@@ -74,20 +74,15 @@ journalctl -u linux-mcp-http.service -f
 cd lrm-mcp-agent
 make build
 
-# 専用ユーザー作成
-sudo useradd -r -s /bin/false linux-agent
-
-# 証明書生成 (自己署名)
-openssl req -x509 -newkey rsa:4096 -keyout key.pem -out cert.pem -days 365 -nodes
-
 # 設定ファイル編集
 cp config.yml.example config.yml
 # config.yml を編集してトークンとallowlistを設定
 
-# systemd で起動
-sudo cp scripts/linux-agent.service /etc/systemd/system/
-sudo systemctl enable linux-agent
-sudo systemctl start linux-agent
+# SAN付きTLS証明書の発行、専用ユーザー/systemd設定、credential登録、起動・health check
+sudo LRM_SERVER_ID=web01 \
+  LRM_AGENT_CERT_DNS_NAME=ubuntu-server1.local \
+  LRM_CONSOLE_URL=https://console.example.jp \
+  ./scripts/setup.sh --provision
 ```
 
 ---
@@ -221,6 +216,12 @@ Goが無い環境では `make dist` (Docker で linux/amd64 をビルド) を実
 ディレクトリ (または同ディレクトリ) へコピーする。`credential-issue` が見つからない場合は
 探索パスとビルド手順を表示して異常終了する。
 
+`--provision` はAgent TLS証明書も用意する。既定では `LRM_AGENT_CERT_DNS_NAME`
+(未指定時は `hostname -f`) と `localhost` をSANに含む自己署名証明書を発行し、
+秘密鍵をAgentホストの `/var/lib/lrm-mcp-agent/data/server.key` に0600で保存する。
+社内CA発行の証明書を使う場合は `LRM_AGENT_TLS_CERT_FILE` と
+`LRM_AGENT_TLS_KEY_FILE` の両方を指定する。
+
 ```bash
 sudo ./scripts/setup.sh --provision
 ```
@@ -230,6 +231,7 @@ sudo ./scripts/setup.sh --provision
 ```bash
 sudo LRM_SERVER_ID=web01 LRM_CREDENTIAL_NAME=web01-agent LRM_CREDENTIAL_SCOPE=operator \
      LRM_AGENT_ADMIN_TOKEN_FILE=/root/.lrm-admin-secret \
+  LRM_AGENT_CERT_DNS_NAME=ubuntu-server1.local \
      LRM_CONSOLE_URL=https://console.example.jp \
      LRM_CONSOLE_AUTH_HEADER_FILE=/root/.console-auth-header \
      LRM_REQUIRE_REGISTRATION=1 ./scripts/setup.sh --provision
@@ -244,10 +246,22 @@ sudo LRM_SERVER_ID=web01 LRM_CREDENTIAL_NAME=web01-agent LRM_CREDENTIAL_SCOPE=op
 | 一時ファイル | `trap` で終了時に削除 |
 | admin hash の上書き | 既定は拒否。`LRM_REPLACE_ADMIN_TOKEN=1` で明示置換 |
 | credential の token id 重複 | エラーで停止し config.yml を変更しない |
+| Agent TLS証明書 | SAN付きで発行してconfig.ymlへ設定。既存証明書は既定で再利用し、置換には `LRM_REISSUE_AGENT_CERT=1` が必要 |
+| 自己署名証明書 | 公開証明書は `server.crt`。MCP Serverへ安全にコピーし、`agent.tls_verify` に証明書/連結bundleのパスを設定 |
+| CA発行証明書 | `LRM_AGENT_TLS_CERT_FILE` と `LRM_AGENT_TLS_KEY_FILE` を指定。秘密鍵はAgentから持ち出さない |
 | Console登録失敗 | 登録用ペイロード (生トークン含む/0600) を保存して再送を案内。`LRM_REQUIRE_REGISTRATION=1` なら異常終了 |
 | 非対話での入力不足 | 明示エラーで終了する (プロンプト待ちしない) |
 | サービス操作 | `systemctl` が無い環境 (コンテナ等) では警告のみで継続 |
-| health check | `agent.listen` のポートへ `https://127.0.0.1:<port>/v1/health`。自己署名証明書は `LRM_AGENT_HEALTH_INSECURE=1` |
+| health check | SANのDNS名をloopbackへ解決して検証。自己署名証明書は発行証明書を使い、別CAは `LRM_AGENT_HEALTH_CA_FILE` を指定 |
+
+自己署名証明書の場合、Console/MCP Server側へ公開証明書をコピーし、例えば `config.yml` に設定する。
+
+```yaml
+agent:
+  tls_verify: /etc/linux-mcp-server/trust/agent-certificates.pem
+```
+
+複数Agentを自己署名で運用する場合は、各Agentの公開証明書を連結したPEM bundleを指定する。本番では共通の社内CAでAgent証明書を発行し、MCP ServerにはCA証明書を信頼させる方式を推奨する。証明書を交換した場合はtrust bundleも更新する。
 
 #### 環境変数からの参照登録 (Secret Manager連携)
 
@@ -320,8 +334,8 @@ curl -X POST http://localhost:8080/api/agent-credentials/cleanup-grace-periods
 |------|------|------|
 | `接続失敗 (not_responding)` | Agent 未起動 | `systemctl status linux-agent` で確認 |
 | `接続失敗 (unreachable)` | ネットワーク障害 | `curl -k https://agent:8443/v1/health` で確認 |
-| `認証エラー (401)` | トークン無効 | トークン再発行 |
-| `HTTP 403` | 権限不足 | トークンスコープを確認 |
+| `Agent認証失敗 (HTTP 401)` | Agentが登録済みCredentialを受け付けない (未登録・無効化など) | ConsoleのCredentialとAgent側の有効なトークン設定の対応を確認 |
+| `Agentのポリシーで拒否されました (HTTP 403): ...` | Agentの応答に拒否理由が含まれる | 表示された理由を確認。例: `operator scope required` はスコープ、`command not in token allowlist` / `command not in global allowlist` はコマンド許可リスト、`service not in ... allowlist` はサービス許可リストを確認 |
 | `HTTP 429` | レート制限 | 待機後再試 |
 
 ### 3.3 ログの確認

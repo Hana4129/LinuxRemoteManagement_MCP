@@ -87,6 +87,41 @@ func SetAdminTokenHash(path, hash string, replace bool) (bool, error) {
 	return true, nil
 }
 
+// SetTLSCertificatePaths は Agent のサーバー証明書と秘密鍵のパスを設定する。
+// 既存コメントや未知の設定キーは保持し、同じ値ならファイルを書き換えない。
+func SetTLSCertificatePaths(path, certFile, keyFile string) (bool, error) {
+	if strings.TrimSpace(certFile) == "" || strings.TrimSpace(keyFile) == "" {
+		return false, fmt.Errorf("TLS certificate and key paths are required")
+	}
+	doc, mode, err := loadDocument(path)
+	if err != nil {
+		return false, err
+	}
+	root, err := rootMapping(doc)
+	if err != nil {
+		return false, err
+	}
+	agentMap, err := childMapping(root, "agent")
+	if err != nil {
+		return false, err
+	}
+	tlsMap, err := childMapping(agentMap, "tls")
+	if err != nil {
+		return false, err
+	}
+	certValue := mapValue(tlsMap, "cert_file")
+	keyValue := mapValue(tlsMap, "key_file")
+	if certValue != nil && keyValue != nil && certValue.Value == certFile && keyValue.Value == keyFile {
+		return false, nil
+	}
+	setMapValue(tlsMap, "cert_file", certFile)
+	setMapValue(tlsMap, "key_file", keyFile)
+	if err := saveDocument(path, doc, mode); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // AppendTokenEntry は config.yml の agent.tokens へ token entry を追記する。
 //
 // 既存のコメントや未知のキーは保持される。token id が重複する場合は

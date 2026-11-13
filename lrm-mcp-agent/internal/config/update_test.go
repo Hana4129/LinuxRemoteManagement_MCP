@@ -227,6 +227,48 @@ func TestSetAdminTokenHash_EmptyFile(t *testing.T) {
 	}
 }
 
+func TestSetTLSCertificatePaths_PreservesConfigAndIsIdempotent(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yml")
+	writeTestConfig(t, path, adminTestConfig)
+
+	certFile := "/var/lib/lrm-mcp-agent/data/server.crt"
+	keyFile := "/var/lib/lrm-mcp-agent/data/server.key"
+	changed, err := SetTLSCertificatePaths(path, certFile, keyFile)
+	if err != nil {
+		t.Fatalf("SetTLSCertificatePaths: %v", err)
+	}
+	if !changed {
+		t.Fatal("expected certificate paths to be added")
+	}
+	out := readFileString(t, path)
+	for _, want := range []string{
+		"# LRM Agent configuration",
+		"unknown_future_key: keep-me",
+		"cert_file: " + certFile,
+		"key_file: " + keyFile,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("updated config does not contain %q:\n%s", want, out)
+		}
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load after update: %v", err)
+	}
+	if cfg.Agent.TLS.CertFile != certFile || cfg.Agent.TLS.KeyFile != keyFile {
+		t.Fatalf("TLS paths = (%q, %q), want (%q, %q)", cfg.Agent.TLS.CertFile, cfg.Agent.TLS.KeyFile, certFile, keyFile)
+	}
+	first := readFileString(t, path)
+	changed, err = SetTLSCertificatePaths(path, certFile, keyFile)
+	if err != nil || changed {
+		t.Fatalf("second SetTLSCertificatePaths = (%v, %v), want (false, nil)", changed, err)
+	}
+	if got := readFileString(t, path); got != first {
+		t.Error("idempotent call rewrote config")
+	}
+}
+
 func TestAppendTokenEntry_PreservesAndAppends(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.yml")

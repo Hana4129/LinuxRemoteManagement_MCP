@@ -26,6 +26,10 @@ REGISTER_ONLY=0
 REGISTRATION_INCOMPLETE=0
 REGISTRATION_CONSOLE_URL=""
 REGISTRATION_PENDING=""
+TLS_CERT_FILE=""
+TLS_KEY_FILE=""
+TLS_CERT_DNS_NAME=""
+TLS_CERT_SELF_SIGNED=0
 
 # ファイルを カレント → スクリプトの親 → dist/<os>-<arch> の順に探す
 find_source_file() {
@@ -43,34 +47,22 @@ usage() {
     cat <<'USAGE'
 Usage: setup.sh [--provision] [--register-only] [-h|--help]
 
-  (no option)  Agentを導入する (ユーザー/ディレクトリ/バイナリ/config/systemd unit)
-  --provision  上記に加えて、管理トークンhash設定 → credential発行 → Console登録 →
-               サービス起動・疎通確認 までを行う。既定は対話式で、下記の環境変数を
-               与えると非対話でも実行できる。
-  --register-only
-               保存済みの登録用ペイロード (pending-registration.json) を Console へ
-               1回だけ提出する。--provision でConsole登録が未完了だったときの再送用。
-               credential発行やconfig更新はせず、導入処理もスキップする。
+No option:       Agentユーザー、ディレクトリ、バイナリ、config、systemd unitを導入
+--provision:     SAN付きTLS証明書、管理token hash、credentialを設定し、
+                 Console登録、サービス起動、health checkまで実行
+--register-only: 保存済みcredential登録ペイロードをConsoleへ再送
 
-Provision用の環境変数 (--provision / --register-only で共通):
-  LRM_SERVER_ID                Console側のNode/server id (--provision では必須)
-  LRM_CREDENTIAL_NAME          credential名 (既定: <server id>-agent)
-  LRM_CREDENTIAL_SCOPE         readonly|operator (既定: operator)
-  LRM_AGENT_ADMIN_TOKEN_FILE   管理secretを格納したファイル ('-' で標準入力)
-  LRM_REPLACE_ADMIN_TOKEN=1    既存と異なる admin_token_hash も置換する
-  LRM_CONSOLE_URL              ConsoleのURL (例: https://console.example.jp)
-  LRM_CONSOLE_AUTH_HEADER_FILE 認証ヘッダを格納したファイル (1行に1ヘッダ / 複数行可)
-                               (例: Authorization: Basic ...
-                                    または Cookie と X-CSRF-Token の2行)
-  LRM_CONSOLE_USER             Basic認証のユーザー名 (passwordファイルと併用)
-  LRM_CONSOLE_PASSWORD_FILE    Basic認証のパスワードを格納したファイル
-  LRM_CONSOLE_CURL_INSECURE=1  Console接続でTLS検証をスキップする
-  LRM_AGENT_HEALTH_INSECURE=1  Agent health checkでTLS検証をスキップする
-  LRM_REQUIRE_REGISTRATION=1   Console登録ができない場合に異常終了する
-  LRM_PENDING_REGISTRATION_FILE 未登録時のペイロード保存先
-                               (既定: <CONFIG_DIR>/pending-registration.json)
-  LRM_CREDENTIAL_ISSUE_BIN     credential-issue のパス (既定: 自動検出)
-  LRM_NONINTERACTIVE=1         対話を行わない
+証明書設定:
+  LRM_AGENT_CERT_DNS_NAME      SAN接続名 (既定: hostname -f)
+  LRM_AGENT_CERT_DNS_NAMES     追加SAN DNS名 (カンマ区切り)
+  LRM_AGENT_CERT_IPS           追加SAN IP (カンマ区切り)
+  LRM_AGENT_TLS_CERT_FILE      CA発行済み証明書 (chain PEM可)
+  LRM_AGENT_TLS_KEY_FILE       対応する秘密鍵
+  LRM_REISSUE_AGENT_CERT=1     既存証明書を明示的に置換
+  LRM_AGENT_HEALTH_CA_FILE     health check用CA/証明書PEM
+
+Provisionには LRM_SERVER_ID が必要です。その他のcredential、管理secret、
+Console認証の設定は scripts/setup.sh --help を参照してください。
 
 secretはコマンドライン引数へ渡さず、ログにも残さない。一時ファイルは終了時に削除する。
 USAGE
@@ -105,9 +97,9 @@ if ! id "$USER" > /dev/null 2>&1; then
 fi
 
 # Create directories
-mkdir -p "$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR"
-chown "$USER:$GROUP" "$DATA_DIR" "$LOG_DIR"
-chmod 700 "$DATA_DIR" "$LOG_DIR"
+mkdir -p "$CONFIG_DIR" "$DATA_DIR/data" "$LOG_DIR"
+chown "$USER:$GROUP" "$DATA_DIR" "$DATA_DIR/data" "$LOG_DIR"
+chmod 700 "$DATA_DIR" "$DATA_DIR/data" "$LOG_DIR"
 
 # Install binaries (if built)
 for bin in lrm-mcp-agent credential-issue; do
@@ -205,6 +197,103 @@ agent_port() {
     esac
 }
 
+# provision_tls_certificate は接続名をSANに含むAgentサーバー証明書を配置し、
+# credential-issue経由でconfig.ymlへ安全に登録する。
+provision_tls_certificate() {
+    local issue_bin="$1" tmpdir="$2"
+    local cert_dir="$DATA_DIR/data"
+    local cert_file="$cert_dir/server.crt" key_file="$cert_dir/server.key"
+    local supplied_cert="${LRM_AGENT_TLS_CERT_FILE:-}" supplied_key="${LRM_AGENT_TLS_KEY_FILE:-}"
+    local cert_dns="${LRM_AGENT_CERT_DNS_NAME:-}"
+    local dns_extra="${LRM_AGENT_CERT_DNS_NAMES:-}" ip_extra="${LRM_AGENT_CERT_IPS:-}"
+    local san host
+
+    [ -n "$cert_dns" ] || cert_dns=$(hostname -f 2>/dev/null || hostname)
+    [[ "$cert_dns" =~ ^[A-Za-z0-9.-]+$ ]] || provision_die "不正な LRM_AGENT_CERT_DNS_NAME: $cert_dns"
+    TLS_CERT_DNS_NAME="$cert_dns"
+    TLS_CERT_FILE="$cert_file"
+    TLS_KEY_FILE="$key_file"
+
+    if { [ -n "$supplied_cert" ] && [ -z "$supplied_key" ]; } || { [ -z "$supplied_cert" ] && [ -n "$supplied_key" ]; }; then
+        provision_die "LRM_AGENT_TLS_CERT_FILE と LRM_AGENT_TLS_KEY_FILE は両方指定してください"
+    fi
+
+    if [ -f "$cert_file" ] && [ -f "$key_file" ] && [ "${LRM_REISSUE_AGENT_CERT:-0}" != "1" ]; then
+        if [ -n "$supplied_cert" ]; then
+            provision_die "既存証明書を置き換えるには LRM_REISSUE_AGENT_CERT=1 を指定してください"
+        fi
+        echo "既存Agent TLS証明書を再利用します: $cert_file"
+    else
+        mkdir -p "$cert_dir"
+        if [ -n "$supplied_cert" ]; then
+            [ -r "$supplied_cert" ] || provision_die "TLS証明書が読めません: $supplied_cert"
+            [ -r "$supplied_key" ] || provision_die "TLS秘密鍵が読めません: $supplied_key"
+            if [ "$(readlink -f "$supplied_cert")" != "$(readlink -f "$cert_file")" ]; then
+                cp -- "$supplied_cert" "$cert_file"
+            fi
+            if [ "$(readlink -f "$supplied_key")" != "$(readlink -f "$key_file")" ]; then
+                cp -- "$supplied_key" "$key_file"
+            fi
+            TLS_CERT_SELF_SIGNED=0
+        else
+            command -v openssl >/dev/null 2>&1 || provision_die "証明書発行には openssl が必要です"
+            san="DNS:$cert_dns,DNS:localhost,IP:127.0.0.1,IP:::1"
+            dns_extra="${dns_extra//,/ }"
+            # shellcheck disable=SC2086
+            for host in $dns_extra; do
+                [[ "$host" =~ ^[A-Za-z0-9.-]+$ ]] || provision_die "不正なDNS SAN名: $host"
+                san="$san,DNS:$host"
+            done
+            ip_extra="${ip_extra//,/ }"
+            # shellcheck disable=SC2086
+            for host in $ip_extra; do
+                [[ "$host" =~ ^[0-9A-Fa-f:.]+$ ]] || provision_die "不正なIP SAN値: $host"
+                san="$san,IP:$host"
+            done
+            openssl req -x509 -nodes -days 397 -newkey rsa:3072 \
+                -keyout "$key_file" -out "$cert_file" \
+                -subj "/CN=$cert_dns" \
+                -addext "subjectAltName=$san" \
+                -addext "extendedKeyUsage=serverAuth" \
+                -addext "keyUsage=digitalSignature,keyEncipherment" \
+                >"$tmpdir/cert-issue.out" 2>&1 || {
+                    cat "$tmpdir/cert-issue.out" >&2
+                    provision_die "Agent TLS証明書の自己署名に失敗しました"
+                }
+            TLS_CERT_SELF_SIGNED=1
+        fi
+    fi
+
+    chmod 644 "$cert_file"
+    chmod 600 "$key_file"
+    chown "$USER:$GROUP" "$cert_file" "$key_file"
+
+    command -v openssl >/dev/null 2>&1 || provision_die "証明書検証には openssl が必要です"
+    openssl x509 -in "$cert_file" -noout -checkhost "$cert_dns" >/dev/null 2>&1 ||
+        provision_die "証明書SANに $cert_dns がありません (LRM_AGENT_CERT_DNS_NAME / 外部証明書を確認してください)"
+    openssl x509 -in "$cert_file" -pubkey -noout >"$tmpdir/cert-public.pem" || provision_die "TLS証明書を読み取れません"
+    openssl pkey -in "$key_file" -pubout >"$tmpdir/key-public.pem" 2>/dev/null || provision_die "TLS秘密鍵を読み取れません"
+    cmp -s "$tmpdir/cert-public.pem" "$tmpdir/key-public.pem" || provision_die "TLS証明書と秘密鍵が一致しません"
+    local cert_subject cert_issuer
+    cert_subject=$(openssl x509 -in "$cert_file" -noout -subject -nameopt RFC2253 | sed 's/^subject=//')
+    cert_issuer=$(openssl x509 -in "$cert_file" -noout -issuer -nameopt RFC2253 | sed 's/^issuer=//')
+    if [ -n "$cert_subject" ] && [ "$cert_subject" = "$cert_issuer" ]; then
+        TLS_CERT_SELF_SIGNED=1
+    fi
+
+    "$issue_bin" -set-server-cert -tls-cert-file "$cert_file" -tls-key-file "$key_file" \
+        -config "$CONFIG_FILE" || provision_die "Agent TLS証明書パスのconfig設定に失敗しました"
+    chown "$USER:$GROUP" "$CONFIG_FILE"
+    chmod 600 "$CONFIG_FILE"
+
+    local fingerprint
+    fingerprint=$(openssl x509 -in "$cert_file" -noout -fingerprint -sha256 | sed 's/^[^=]*=//')
+    echo "Agent TLS証明書: $cert_file"
+    echo "Agent TLS鍵     : $key_file (秘密鍵。Agentホストから持ち出さない)"
+    echo "証明書SAN       : $cert_dns"
+    echo "SHA-256指紋     : $fingerprint"
+}
+
 run_provision() {
     umask 077
 
@@ -250,7 +339,11 @@ run_provision() {
     console_url="${console_url%/}"
 
     echo ""
-    echo "--- 1/4: Agent管理トークン (agent.admin_token_hash) ---"
+    echo "--- 1/5: Agent TLSサーバー証明書 ---"
+    provision_tls_certificate "$issue_bin" "$tmpdir"
+
+    echo ""
+    echo "--- 2/5: Agent管理トークン (agent.admin_token_hash) ---"
     local admin_source="${LRM_AGENT_ADMIN_TOKEN_FILE:-}"
     if [ -z "$admin_source" ] && is_interactive; then
         local input_secret=""
@@ -285,7 +378,7 @@ run_provision() {
     fi
 
     echo ""
-    echo "--- 2/4: Agent credential 発行 (config.yml へ追記) ---"
+    echo "--- 3/5: Agent credential 発行 (config.yml へ追記) ---"
     local reg_file="$tmpdir/registration.json"
     if ! "$issue_bin" -name "$cred_name" -scope "$cred_scope" -config "$CONFIG_FILE" -apply \
         -registration-file "$reg_file" -server-id "$server_id"; then
@@ -295,7 +388,7 @@ run_provision() {
     chmod 600 "$CONFIG_FILE"
 
     echo ""
-    echo "--- 3/4: Console 登録 (POST /api/agent-credentials) ---"
+    echo "--- 4/5: Console 登録 (POST /api/agent-credentials) ---"
     local registered=0
     local pending_file="${LRM_PENDING_REGISTRATION_FILE:-$CONFIG_DIR/pending-registration.json}"
     if [ -n "$console_url" ]; then
@@ -325,7 +418,7 @@ run_provision() {
     fi
 
     echo ""
-    echo "--- 4/4: サービス起動と疎通確認 ---"
+    echo "--- 5/5: サービス起動と疎通確認 ---"
     if command -v systemctl >/dev/null 2>&1; then
         systemctl daemon-reload 2>/dev/null || true
         if systemctl restart "$SERVICE"; then
@@ -338,16 +431,23 @@ run_provision() {
         echo "WARN: systemctl が無いためサービス操作をスキップしました (コンテナ等)" >&2
     fi
 
-    local port health_url health_code="" health_insecure=""
+    local port health_url health_code="" health_ca_file=""
     port=$(agent_port)
-    health_url="https://127.0.0.1:$port/v1/health"
-    if [ "${LRM_AGENT_HEALTH_INSECURE:-0}" = "1" ]; then
-        health_insecure="-k"
+    health_url="https://$TLS_CERT_DNS_NAME:$port/v1/health"
+    health_ca_file="${LRM_AGENT_HEALTH_CA_FILE:-}"
+    if [ -z "$health_ca_file" ] && [ "$TLS_CERT_SELF_SIGNED" = "1" ]; then
+        health_ca_file="$TLS_CERT_FILE"
     fi
     if command -v curl >/dev/null 2>&1; then
-        # shellcheck disable=SC2086
-        health_code=$(curl -sS $health_insecure -o "$tmpdir/health.json" -w '%{http_code}' \
-            "$health_url" 2>/dev/null) || health_code=""
+        local curl_tls_args=()
+        if [ "${LRM_AGENT_HEALTH_INSECURE:-0}" = "1" ]; then
+            curl_tls_args=(-k)
+        elif [ -n "$health_ca_file" ]; then
+            curl_tls_args=(--cacert "$health_ca_file")
+        fi
+        health_code=$(curl -sS "${curl_tls_args[@]}" \
+            --resolve "$TLS_CERT_DNS_NAME:$port:127.0.0.1" \
+            -o "$tmpdir/health.json" -w '%{http_code}' "$health_url" 2>/dev/null) || health_code=""
         if [ "$health_code" = "200" ]; then
             echo "      health check OK ($health_url)" >&2
         else
@@ -367,6 +467,12 @@ run_provision() {
     fi
     echo "  config.yml      : $CONFIG_FILE"
     echo "  health check    : $health_url"
+    if [ "$TLS_CERT_SELF_SIGNED" = "1" ]; then
+        echo "  TLS trust       : $TLS_CERT_FILE をMCP Serverへ安全にコピーし、"
+        echo "                    agent.tls_verify にそのファイルまたは連結CA bundleのパスを設定してください"
+    else
+        echo "  TLS trust       : CA発行証明書。MCP Server側で発行CAが信頼されていることを確認してください"
+    fi
 }
 
 # curl 設定ファイル (-K) に埋め込む値のエスケープ (バックスラッシュとダブルクォート)

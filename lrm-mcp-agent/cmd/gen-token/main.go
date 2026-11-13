@@ -19,6 +19,9 @@ const usage = `credential-issue - Agent側でMCP Server用credentialを発行し
 使い方 (Agent管理トークンのhash設定):
   credential-issue -set-admin-token -admin-token-file <path|-> [-config config.yml] [-replace-admin-token]
 
+使い方 (TLSサーバー証明書の設定):
+	credential-issue -set-server-cert -tls-cert-file <path> -tls-key-file <path> [-config config.yml]
+
 説明:
   (発行モード) CSPRNGで生トークンを生成し、SHA-256 hashをAgentのconfig.ymlへ登録する。
   生トークンの受け渡し方法は次の2通り:
@@ -49,6 +52,9 @@ func main() {
 	registrationFile := flag.String("registration-file", "", "write the Console registration JSON to this file (0600)")
 	serverID := flag.String("server-id", "", "Console-side server id (required with -registration-file)")
 	setAdminToken := flag.Bool("set-admin-token", false, "set agent.admin_token_hash from -admin-token-file")
+	setServerCert := flag.Bool("set-server-cert", false, "set agent.tls.cert_file and key_file")
+	tlsCertFile := flag.String("tls-cert-file", "", "TLS server certificate path")
+	tlsKeyFile := flag.String("tls-key-file", "", "TLS server private key path")
 	adminTokenFile := flag.String("admin-token-file", "-", "file holding the admin secret ('-' = stdin)")
 	replaceAdminToken := flag.Bool("replace-admin-token", false, "allow overwriting an existing different admin_token_hash")
 	showUsage := flag.Bool("help", false, "show usage")
@@ -67,7 +73,23 @@ func main() {
 		}
 		return
 	}
-
+	if *setServerCert {
+		if strings.TrimSpace(*tlsCertFile) == "" || strings.TrimSpace(*tlsKeyFile) == "" {
+			fmt.Fprintln(os.Stderr, "error: -tls-cert-file and -tls-key-file are required with -set-server-cert")
+			os.Exit(2)
+		}
+		changed, err := config.SetTLSCertificatePaths(*configPath, *tlsCertFile, *tlsKeyFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		if changed {
+			fmt.Fprintf(os.Stderr, "config.yml updated: agent.tls certificate paths (backup: %s.bak)\n", *configPath)
+		} else {
+			fmt.Fprintln(os.Stderr, "agent.tls certificate paths already configured (no change)")
+		}
+		return
+	}
 	nameValue := strings.TrimSpace(*name)
 	if nameValue == "" {
 		fmt.Fprint(os.Stderr, usage)
