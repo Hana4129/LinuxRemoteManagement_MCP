@@ -182,7 +182,7 @@ func (e *Engine) CanRunCommand(tokenID, command string) (bool, string) {
 	// token-specific command allowlist
 	if len(tok.Commands) > 0 {
 		for _, c := range tok.Commands {
-			if c == command {
+			if commandMatches(c, command) {
 				return true, ""
 			}
 		}
@@ -191,13 +191,46 @@ func (e *Engine) CanRunCommand(tokenID, command string) (bool, string) {
 	// fall back to global allowlist
 	if len(e.global.Commands) > 0 {
 		for _, c := range e.global.Commands {
-			if c == command {
+			if commandMatches(c, command) {
 				return true, ""
 			}
 		}
 		return false, "command not in global allowlist"
 	}
 	return false, "no command allowlist configured"
+}
+
+const containerPlaceholder = "{container}"
+
+func commandMatches(allowed, command string) bool {
+	if allowed == command {
+		return true
+	}
+	if !strings.HasSuffix(allowed, containerPlaceholder) {
+		return false
+	}
+	prefix := strings.TrimSuffix(allowed, containerPlaceholder)
+	if !strings.HasSuffix(prefix, " ") || !strings.HasPrefix(command, prefix) {
+		return false
+	}
+	return safeContainerRef(strings.TrimPrefix(command, prefix))
+}
+
+func safeContainerRef(ref string) bool {
+	if len(ref) == 0 || len(ref) > 255 || !isASCIIAlphaNumeric(ref[0]) {
+		return false
+	}
+	for i := 1; i < len(ref); i++ {
+		c := ref[i]
+		if !isASCIIAlphaNumeric(c) && c != '_' && c != '.' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlphaNumeric(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
 }
 
 // CanWriteFile authorizes writing to path. Writing is destructive, so it

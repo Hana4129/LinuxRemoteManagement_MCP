@@ -21,10 +21,10 @@ func hashToken(token string) string {
 func newTestConfig(dataDir string) *config.Config {
 	cfg := &config.Config{
 		Agent: config.AgentConfig{
-			Name:    "test-agent",
-			Listen:  ":8443",
-			DataDir: dataDir,
-			Env:     "test",
+			Name:           "test-agent",
+			Listen:         ":8443",
+			DataDir:        dataDir,
+			Env:            "test",
 			AdminTokenHash: hashToken("admin-secret"),
 			TLS: config.TLSConfig{
 				AutoCertFile: dataDir + "/server.crt",
@@ -49,6 +49,7 @@ func newTestConfig(dataDir string) *config.Config {
 						"/usr/bin/docker inspect",
 						"/usr/bin/docker compose ls",
 						"/usr/bin/docker compose config",
+						"/usr/bin/docker logs --tail 100 {container}",
 					},
 					Services: []string{
 						"nginx",
@@ -59,13 +60,14 @@ func newTestConfig(dataDir string) *config.Config {
 				Commands: []string{
 					"systemctl restart nginx",
 					"/usr/bin/docker ps",
-						"/usr/bin/docker ps -a",
-						"/usr/bin/docker inspect",
-						"/usr/bin/docker compose ls",
+					"/usr/bin/docker ps -a",
+					"/usr/bin/docker inspect",
+					"/usr/bin/docker compose ls",
 					"/usr/bin/docker ps -a",
 					"/usr/bin/docker inspect",
 					"/usr/bin/docker compose ls",
 					"/usr/bin/docker compose config",
+					"/usr/bin/docker logs --tail 100 {container}",
 				},
 				Services: []string{
 					"nginx",
@@ -85,8 +87,8 @@ func newTestConfig(dataDir string) *config.Config {
 				Burst:     10,
 			},
 			Audit: config.AuditConfig{
-				Enabled:  false,
-				LogFile:  dataDir + "/audit.log",
+				Enabled: false,
+				LogFile: dataDir + "/audit.log",
 			},
 		},
 	}
@@ -256,13 +258,14 @@ func TestHandleExecute_DockerCommands_OperatorAllowed(t *testing.T) {
 	// T3: docker read-only commands should be allowed for operator token
 	dockerCommands := []string{
 		"/usr/bin/docker ps",
-						"/usr/bin/docker ps -a",
-						"/usr/bin/docker inspect",
-						"/usr/bin/docker compose ls",
+		"/usr/bin/docker ps -a",
+		"/usr/bin/docker inspect",
+		"/usr/bin/docker compose ls",
 		"/usr/bin/docker ps -a",
 		"/usr/bin/docker inspect",
 		"/usr/bin/docker compose ls",
 		"/usr/bin/docker compose config",
+		"/usr/bin/docker logs --tail 100 test-container",
 	}
 	for _, cmd := range dockerCommands {
 		req := httptest.NewRequest("POST", "/v1/execute", strings.NewReader(`{"command":"`+cmd+`"}`))
@@ -275,6 +278,25 @@ func TestHandleExecute_DockerCommands_OperatorAllowed(t *testing.T) {
 
 		if rr.Code != http.StatusOK {
 			t.Errorf("expected 200 for operator docker command %q, got %d", cmd, rr.Code)
+		}
+	}
+}
+
+func TestHandleExecute_DockerLogs_RejectsUnsafeContainerReference(t *testing.T) {
+	agent := newTestAgent(t)
+	defer agent.Shutdown()
+	for _, command := range []string{
+		"/usr/bin/docker logs --tail 100 test-container;id",
+		"/usr/bin/docker logs --tail 100 ../container",
+		"/usr/bin/docker logs --tail 100 test-container --follow",
+	} {
+		req := httptest.NewRequest("POST", "/v1/execute", strings.NewReader(`{"command":"`+command+`"}`))
+		req.Header.Set("Authorization", "Bearer op-secret")
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		agent.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusForbidden {
+			t.Errorf("expected 403 for unsafe docker logs command %q, got %d", command, rr.Code)
 		}
 	}
 }

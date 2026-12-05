@@ -4,7 +4,7 @@ import "testing"
 
 func newTestEngine() *Engine {
 	global := GlobalPolicy{
-		Commands:      []string{"/usr/bin/systemctl restart nginx", "/usr/bin/docker ps", "/usr/bin/docker ps -a", "/usr/bin/docker inspect", "/usr/bin/docker compose ls", "/usr/bin/docker compose config"},
+		Commands:      []string{"/usr/bin/systemctl restart nginx", "/usr/bin/docker ps", "/usr/bin/docker ps -a", "/usr/bin/docker inspect", "/usr/bin/docker compose ls", "/usr/bin/docker compose config", "/usr/bin/docker logs --tail 100 {container}"},
 		Services:      []string{"nginx", "docker"},
 		AllowedPaths:  []string{"/etc/", "/var/log/"},
 		DeniedPaths:   []string{"/etc/shadow", "/etc/sudoers"},
@@ -13,7 +13,7 @@ func newTestEngine() *Engine {
 	e := NewEngine(global)
 	e.AddToken(TokenPolicy{ID: "ro", Name: "readonly", Scope: ScopeReadonly})
 	e.AddToken(TokenPolicy{ID: "op", Name: "operator", Scope: ScopeOperator,
-		Commands: []string{"/usr/bin/systemctl restart docker", "/usr/bin/docker ps", "/usr/bin/docker compose config"},
+		Commands: []string{"/usr/bin/systemctl restart docker", "/usr/bin/docker ps", "/usr/bin/docker compose config", "/usr/bin/docker logs --tail 100 {container}"},
 		Services: []string{"nginx"},
 		Files:    []string{"/etc/nginx/nginx.conf"},
 	})
@@ -89,6 +89,18 @@ func TestCanRunCommand(t *testing.T) {
 	}
 	if ok, _ := e.CanRunCommand("op", "/usr/bin/docker compose config"); !ok {
 		t.Error("operator token should run docker compose config (T3)")
+	}
+	if ok, _ := e.CanRunCommand("op", "/usr/bin/docker logs --tail 100 web_1"); !ok {
+		t.Error("operator token should read the last 100 container log lines")
+	}
+	for _, command := range []string{
+		"/usr/bin/docker logs --tail 100 web_1 --follow",
+		"/usr/bin/docker logs --tail 100 ../web",
+		"/usr/bin/docker logs --tail 100 web_1;id",
+	} {
+		if ok, _ := e.CanRunCommand("op", command); ok {
+			t.Errorf("unsafe Docker log command must be denied: %s", command)
+		}
 	}
 	if ok, _ := e.CanRunCommand("op", "/usr/bin/docker rm"); ok {
 		t.Error("docker rm not in allowlist must be denied")
@@ -220,4 +232,3 @@ func TestCanReadFile_NoPartialMatch(t *testing.T) {
 		t.Error("/var/log itself should be readable")
 	}
 }
-

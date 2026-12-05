@@ -9,6 +9,7 @@ import argparse
 import json
 import logging
 import platform
+import re
 import threading
 import time
 from collections import defaultdict
@@ -33,7 +34,14 @@ class PolicyEngine:
 
     def __init__(self, commands=None, services=None, allowed_paths=None,
                  denied_paths=None, write_paths=None) -> None:
-        self.commands = commands or ["/usr/bin/docker ps", "/usr/bin/docker ps -a", "/usr/bin/docker inspect", "/usr/bin/docker compose ls", "/usr/bin/docker compose config"]
+        self.commands = commands or [
+            "/usr/bin/docker ps",
+            "/usr/bin/docker ps -a",
+            "/usr/bin/docker inspect",
+            "/usr/bin/docker compose ls",
+            "/usr/bin/docker compose config",
+            "/usr/bin/docker logs --tail 100 {container}",
+        ]
         self.services = services or ["nginx", "docker", "ssh"]
         self.allowed_paths = allowed_paths or ["/etc/os-release", "/etc/hostname"]
         self.denied_paths = denied_paths or ["/etc/shadow", "/etc/passwd"]
@@ -95,8 +103,23 @@ class PolicyEngine:
         if tok["scope"] != Scope.OPERATOR:
             return False, "operator scope required"
         if tok["commands"]:
-            return (True, "") if command in tok["commands"] else (False, "command not in token allowlist")
-        return (True, "") if command in self.commands else (False, "command not in global allowlist")
+            allowed = any(self._command_matches(item, command) for item in tok["commands"])
+            return (True, "") if allowed else (False, "command not in token allowlist")
+        allowed = any(self._command_matches(item, command) for item in self.commands)
+        return (True, "") if allowed else (False, "command not in global allowlist")
+
+    @staticmethod
+    def _command_matches(allowed, command):
+        marker = "{container}"
+        if allowed == command:
+            return True
+        if not allowed.endswith(marker):
+            return False
+        prefix = allowed[:-len(marker)]
+        if not prefix.endswith(" ") or not command.startswith(prefix):
+            return False
+        container = command[len(prefix):]
+        return re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", container) is not None
 
     def can_write_file(self, token_id, path):
         if not self._tokens:

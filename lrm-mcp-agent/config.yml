@@ -17,7 +17,7 @@ agent:
   tokens:
     - id: "token-001"
       name: "readonly-token"
-      hash: ""  # SHA-256 of the raw token (hex)
+      hash: "acaf7f8e068db4b5f1a8acd1580570a97fd8f79a880f2fff299513b6040dfae5"  # SHA-256 of the raw token (hex)
       scope: readonly
       files:
         - /etc/os-release
@@ -25,11 +25,18 @@ agent:
         - /var/log/syslog
     - id: "token-002"
       name: "operator-token"
-      hash: ""  # SHA-256 of the raw token (hex)
+      hash: "0b77c7317cd2a62e0cef79e2e60820c3cd14a9aee1ff2fe52adfe74bbe8a975e"  # SHA-256 of the raw token (hex)
       scope: operator
       commands:
         - /usr/bin/systemctl restart nginx
         - /usr/bin/systemctl restart docker
+        # Docker read-only commands (T3)
+        - /usr/bin/docker ps
+        - /usr/bin/docker ps -a
+        - /usr/bin/docker inspect
+        - /usr/bin/docker compose ls
+        - /usr/bin/docker compose config
+        - /usr/bin/docker logs --tail 100 {container}
       services:
         - nginx
         - docker
@@ -42,6 +49,13 @@ agent:
     commands:
       - /usr/bin/systemctl restart nginx
       - /usr/bin/systemctl restart docker
+      # Docker read-only commands (T3)
+      - /usr/bin/docker ps
+      - /usr/bin/docker ps -a
+      - /usr/bin/docker inspect
+      - /usr/bin/docker compose ls
+      - /usr/bin/docker compose config
+      - /usr/bin/docker logs --tail 100 {container}
     services:
       - nginx
       - docker

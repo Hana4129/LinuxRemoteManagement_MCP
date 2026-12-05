@@ -32,7 +32,7 @@ class TestPolicyEngine:
         self.engine.add_token("ro-token", scope=Scope.READONLY, files=["/etc/os-release"])
         self.engine.add_token("op-token", scope=Scope.OPERATOR,
                              commands=["systemctl status", "/usr/bin/docker ps",
-                                       "/usr/bin/docker compose config"], services=["nginx"])
+                                       "/usr/bin/docker compose config", "/usr/bin/docker logs --tail 100 {container}"], services=["nginx"])
         self.engine.add_token("disabled-token", scope=Scope.OPERATOR, disabled=True)
 
     def test_readonly_can_read_allowed_file(self):
@@ -70,6 +70,17 @@ class TestPolicyEngine:
         for cmd in ["/usr/bin/docker ps", "/usr/bin/docker compose config"]:
             ok, _ = self.engine.can_run_command("op-token", cmd)
             assert ok is True, f"expected {cmd} to be allowed"
+
+    def test_operator_can_read_bounded_docker_logs(self):
+        ok, _ = self.engine.can_run_command("op-token", "/usr/bin/docker logs --tail 100 web_1")
+        assert ok is True
+        for command in [
+            "/usr/bin/docker logs --tail 100 ../web",
+            "/usr/bin/docker logs --tail 100 web_1 --follow",
+            "/usr/bin/docker logs --tail 100 web_1;id",
+        ]:
+            ok, _ = self.engine.can_run_command("op-token", command)
+            assert ok is False, f"unsafe Docker logs command must be denied: {command}"
 
     def test_global_allowlist_docker_commands(self):
         # op-token has commands set, so global docker commands not in token list are denied
