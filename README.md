@@ -146,14 +146,16 @@ MCP Server      ── mTLS + Agent credential ──▶  Linux Agent (:8443)
 git clone https://github.com/Hana4219/Linux_Remote_Management_MCP.git
 cd Linux_Remote_Management_MCP
 
-# .env でパスワードを設定 (任意)
-echo "LINUX_MCP_CONSOLE_PASS=your-password" >> .env
+# .env で十分に強いパスワードを設定 (必須)
+echo "LINUX_MCP_CONSOLE_PASS=your-strong-password" >> .env
 
 docker compose -f docker-compose.mcp.yml up -d
 
-# → http://127.0.0.1:8080  管理コンソール
+# → http://ubuntu-server1.local:8080  管理コンソール (LANからアクセスする場合)
 # → http://127.0.0.1:8090  MCP Streamable HTTP
 ```
+
+管理コンソールは全ネットワークインターフェースの8080番ポートに公開されます。LANから利用する場合は、ファイアウォールで信頼できる接続元だけに制限してください。インターネットへ直接公開せず、必要に応じてTLS対応リバースプロキシを使用してください。
 
 ### 2. Linux Agent を管理対象サーバーに導入
 

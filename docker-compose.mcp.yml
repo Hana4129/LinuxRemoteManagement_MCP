@@ -1,16 +1,15 @@
 version: "3.8"
 
-# P2-10 ネットワーク境界:
-#   管理コンソール / MCP HTTP は MCP Server ホストの loopback にのみ公開する。
-#   ( ports を "127.0.0.1:ホスト:コンテナ" 形式にすることで、LAN 上の他ホストから
-#     管理endpointへ到達できなくなる。リモートから使う場合は SSH トンネル等で中継する。)
+# 管理コンソールをホストの全ネットワークインターフェースに公開する。
+# LANから利用する場合は、ファイアウォールで信頼できる接続元に制限すること。
+# MCP HTTPは引き続きホストのloopbackにのみ公開する。
 services:
   mcp-console:
     build:
       context: .
       dockerfile: Dockerfile.console
     ports:
-      - "127.0.0.1:8080:8080"
+      - "0.0.0.0:8080:8080"
     volumes:
       - ./mcp-server/data:/app/data
       - ./mcp-server/certs:/app/certs:ro
@@ -19,7 +18,7 @@ services:
     environment:
       - MCP_CONFIG_FILE=/app/config.docker.yml
       - LINUX_MCP_CONSOLE_USER=${LINUX_MCP_CONSOLE_USER:-admin}
-      - LINUX_MCP_CONSOLE_PASS=${LINUX_MCP_CONSOLE_PASS:-admin123}
+      - "LINUX_MCP_CONSOLE_PASS=${LINUX_MCP_CONSOLE_PASS:?Set LINUX_MCP_CONSOLE_PASS in .env}"
       - LINUX_MCP_AGENT_ADMIN_TOKEN=${LINUX_MCP_AGENT_ADMIN_TOKEN:-}
     command: ["uvicorn", "console.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8080"]
     restart: unless-stopped
